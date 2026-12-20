@@ -33,6 +33,8 @@
 #define CPUFREQ_NORMAL  54000000
 
 void set_ahb_boost(bool on);
+/* Clock level changes (CPU/bus dividers) since boot. */
+unsigned long system_clock_switches(void);
 
 #elif (CONFIG_CPU == S5L8720)
 #define CPUFREQ_MAX     266000000

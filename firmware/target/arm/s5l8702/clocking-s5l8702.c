@@ -201,9 +201,20 @@ void clocking_init(const struct clocking_mode *modes, int level)
     soc_set_system_divs(m->cdiv, m->hdiv, m->hprat);
 }
 
+/* Number of clock level changes since boot, for diagnostics. */
+static volatile unsigned long clock_switches;
+
+unsigned long system_clock_switches(void)
+{
+    return clock_switches;
+}
+
 void set_clocking_level(int level)
 {
     const struct clocking_mode *cur, *next;
+
+    if (cur_level != level)
+        clock_switches++;
 
     int step = (level < cur_level) ? -1 : 1;
 
