@@ -220,6 +220,7 @@
     #define SETUPRECVD      (1<<15) /* control OUT */
     #define TXFE            (1<<7)  /* IN */
     #define BACK2BACKSETUP  (1<<6)  /* control OUT */
+    #define NAKINT          (1<<13) /* IN: NAK or zero-length iso sent */
     #define INEPNE          (1<<6)  /* IN */
     #define STATUSRECVD     (1<<5)  /* control OUT */
     #define ITEPMIS         (1<<5)  /* IN */

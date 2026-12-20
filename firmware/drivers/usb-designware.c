@@ -43,6 +43,52 @@
 
 /* Diagnostic counter: incomplete isochronous IN transfers */
 static volatile int iisoixfr_count = 0;
+static volatile int iso_in_sent_count = 0;
+
+/* Isochronous IN endpoints.
+ *
+ * At high speed the host polls once per bInterval, always in the same
+ * microframe of the frame, so the even/odd microframe bit the core wants
+ * has one right value for as long as the stream is open. We search for it
+ * once (try a parity, change it after ISO_HS_TRIAL_MISSES armed microframes
+ * with no packet taken) and then keep it: the first packet the host takes
+ * locks the parity, and the lock is only given up after ISO_HS_LOCK_MISSES
+ * misses in a row (about 100 ms). Full speed does not use any of this.
+ *
+ * All of it is touched with the USB interrupt masked. */
+#define ISO_HS_TRIAL_MISSES 5
+#define ISO_HS_LOCK_MISSES  400
+
+struct usb_dw_iso_in
+{
+    bool locked;
+    bool first_arm;     /* next arm is the first since open/abort */
+    uint8_t parity;     /* 0: SETD0PIDEF (even), 1: SETD1PIDOF (odd) */
+    uint16_t misses;    /* in a row, on this parity */
+    uint16_t max_packet; /* 0: not set by usb_drv_iso_in_open() */
+    uint16_t last_uframe; /* 14-bit counter at the last packet taken */
+    struct usb_drv_iso_in_stats st;
+};
+static struct usb_dw_iso_in iso_in[USB_NUM_ENDPOINTS];
+
+static void usb_dw_iso_in_unlock(int epnum)
+{
+    iso_in[epnum].locked = false;
+    iso_in[epnum].first_arm = true;
+    iso_in[epnum].misses = 0;
+}
+
+/* Keep a record of the raw endpoint interrupt bits (none of the extra
+ * ones are unmasked, this is for the log only). */
+static void usb_dw_iso_in_note_ints(int epnum, uint32_t epints)
+{
+    struct usb_drv_iso_in_stats *st = &iso_in[epnum].st;
+    st->epint_seen |= epints;
+    if (epints & NAKINT)
+        st->nak_seen++;
+    if (epints & ITTXFE)
+        st->ittxfe_seen++;
+}
 
 /* Forward declaration — defined in usb_audio.c */
 extern bool usb_audio_source_streaming(void);
@@ -660,6 +706,12 @@ static void usb_dw_flush_endpoint(int epnum, enum usb_dw_epdir epdir)
     /* Clear all channel interrupts to avoid to process
        pending tokens for the flushed EP. */
     DWC_EPINT(epnum, epdir) = DWC_EPINT(epnum, epdir);
+
+    if (epdir == USB_DW_EPDIR_IN)
+    {
+        usb_dw_iso_in_unlock(epnum);
+        iso_in[epnum].st.flushes++;
+    }
 }
 
 static void usb_dw_unconfigure_ep(int epnum, enum usb_dw_epdir epdir)
@@ -772,6 +824,21 @@ static void usb_dw_epstart(int epnum, enum usb_dw_epdir epdir,
         logf("%s: %s%d %p unaligned", __func__, dw_dir_str[epdir], epnum, buf);
 
     struct usb_dw_ep* dw_ep = usb_dw_get_ep(epnum, epdir);
+
+    if (epnum && epdir == USB_DW_EPDIR_IN && iso_in[epnum].max_packet
+        && ((DWC_DIEPCTL(epnum) >> 18) & 3) == EPTYP_ISOCHRONOUS)
+    {
+        /* One packet per (micro)frame, never above wMaxPacketSize: a
+         * longer packet is a babble error for the host. */
+        if (size > iso_in[epnum].max_packet)
+        {
+            size = iso_in[epnum].max_packet;
+            iso_in[epnum].st.oversize++;
+        }
+        if (size > iso_in[epnum].st.max_xfer)
+            iso_in[epnum].st.max_xfer = size;
+    }
+
     uint32_t xfersize = MIN(size, usb_dw_maxxfersize(epnum, epdir));
 
     dw_ep->addr = (uint32_t*)buf;
@@ -842,9 +909,23 @@ static void usb_dw_epstart(int epnum, enum usb_dw_epdir epdir,
      * this — without it, the transfer never completes (no XFRC). */
     if (((DWC_EPCTL(epnum, epdir) >> 18) & 3) == EPTYP_ISOCHRONOUS)
     {
+        if (epdir == USB_DW_EPDIR_IN && usb_drv_port_speed())
+        {
+            /* High speed: the first arm of a stream tries the next
+             * microframe; every later arm reuses the parity in force. */
+            struct usb_dw_iso_in *iso = &iso_in[epnum];
+            if (!iso->locked && iso->first_arm)
+            {
+                iso->parity = !((DWC_DSTS >> 8) & 1);
+                iso->misses = 0;
+            }
+            iso->first_arm = false;
+            DWC_EPCTL(epnum, epdir) |= EPENA | nak |
+                (iso->parity ? SETD1PIDOF : SETD0PIDEF);
+        }
         /* DSTS SOFFN bit 0 gives current frame parity.
          * Schedule for the opposite parity (= next frame). */
-        if ((DWC_DSTS >> 8) & 1)
+        else if ((DWC_DSTS >> 8) & 1)
             DWC_EPCTL(epnum, epdir) |= EPENA | nak | SETD0PIDEF; /* even */
         else
             DWC_EPCTL(epnum, epdir) |= EPENA | nak | SETD1PIDOF; /* odd */
@@ -1087,7 +1168,36 @@ static void usb_dw_handle_xfer_complete(int epnum, enum usb_dw_epdir epdir)
            usbserial when there is no data to send.
            Skip for isochronous EPs — they have no retry mechanism,
            so a NAK would permanently break the transfer chain. */
-        if (((DWC_DIEPCTL(epnum) >> 18) & 3) != EPTYP_ISOCHRONOUS)
+        if (((DWC_DIEPCTL(epnum) >> 18) & 3) == EPTYP_ISOCHRONOUS)
+        {
+            iso_in_sent_count++;
+            /* The host took a packet: this parity is the right one.
+             * Done before the completion callback arms the next one. */
+            {
+                /* Log only: when, in microframes, the packets go out.
+                 * Read here, so interrupt latency is included. */
+                struct usb_dw_iso_in *iso = &iso_in[epnum];
+                uint16_t uf = (DWC_DSTS >> 8) & 0x3fff;
+                if (iso->st.sent == 0)
+                    iso->st.first_uf = uf & 7;
+                else
+                {
+                    unsigned gap = (uf - iso->last_uframe) & 0x3fff;
+                    if (gap == 8)
+                        iso->st.gap_eq8++;
+                    else if (gap < 8)
+                        iso->st.gap_lt8++;
+                    else
+                        iso->st.gap_gt8++;
+                }
+                iso->st.last_uf = uf & 7;
+                iso->last_uframe = uf;
+            }
+            iso_in[epnum].st.sent++;
+            iso_in[epnum].locked = true;
+            iso_in[epnum].misses = 0;
+        }
+        else
         {
             DWC_DIEPCTL(epnum) |= SNAK;
 
@@ -1194,6 +1304,46 @@ static void usb_dw_handle_token_mismatch(void)
 }
 #endif /* USB_DW_SHARED_FIFO */
 
+/* High speed: an armed microframe ended and the packet is still here. */
+static void usb_dw_iso_in_incomplete(int epnum)
+{
+    struct usb_dw_iso_in *iso = &iso_in[epnum];
+    uint32_t epints = DWC_DIEPINT(epnum);
+
+    usb_dw_iso_in_note_ints(epnum, epints);
+    if (epints & (NAKINT | ITTXFE))
+        DWC_DIEPINT(epnum) = epints & (NAKINT | ITTXFE);
+
+    /* The packet did go out; the transfer-complete path, which runs next
+     * in this same interrupt, takes it from here. */
+    if (epints & XFRC)
+        return;
+
+    iso->st.incomplete++;
+    iso->misses++;
+
+    if (!iso->locked)
+    {
+        if (iso->misses >= ISO_HS_TRIAL_MISSES)
+        {
+            /* Wrong parity (or a host that is not polling): try the
+             * other one. The packet stays where it is. */
+            iso->parity ^= 1;
+            iso->misses = 0;
+            iso->st.flips++;
+            DWC_DIEPCTL(epnum) |= EPENA | CNAK |
+                (iso->parity ? SETD1PIDOF : SETD0PIDEF);
+        }
+    }
+    else if (iso->misses >= ISO_HS_LOCK_MISSES)
+    {
+        /* Nothing taken for about 100 ms: search again. */
+        iso->locked = false;
+        iso->misses = 0;
+        iso->st.lock_drops++;
+    }
+}
+
 static void usb_dw_irq(void)
 {
     int ep;
@@ -1244,7 +1394,20 @@ static void usb_dw_irq(void)
     /* Incomplete isochronous IN transfer — re-arm for the next frame.
      * The DMA address and transfer size are still valid from the original
      * programming; we just need to update the frame parity and re-enable. */
-    if (DWC_GINTSTS & IISOIXFR)
+    if ((DWC_GINTSTS & IISOIXFR) && usb_drv_port_speed())
+    {
+        /* High speed: see the comment at struct usb_dw_iso_in. */
+        DWC_GINTSTS = IISOIXFR;
+        for (ep = 1; ep < USB_NUM_ENDPOINTS; ep++)
+        {
+            uint32_t epctl = DWC_DIEPCTL(ep);
+            if ((epctl & EPENA) &&
+                (((epctl >> 18) & 0x3) == EPTYP_ISOCHRONOUS))
+                usb_dw_iso_in_incomplete(ep);
+        }
+        iisoixfr_count++;
+    }
+    else if (DWC_GINTSTS & IISOIXFR)
     {
         for (ep = 1; ep < USB_NUM_ENDPOINTS; ep++)
         {
@@ -1270,6 +1433,9 @@ static void usb_dw_irq(void)
         if (daint & (1 << ep))
         {
             uint32_t epints = DWC_DIEPINT(ep);
+
+            if (ep && ((DWC_DIEPCTL(ep) >> 18) & 3) == EPTYP_ISOCHRONOUS)
+                usb_dw_iso_in_note_ints(ep, epints);
 
             if (epints & TOC)
             {
@@ -1601,6 +1767,18 @@ static void usb_dw_exit(void)
  */
 
 /* Cancel transfers on configured EPs */
+/* Drop a pending transfer without a completion callback. */
+void usb_drv_abort_transfer(int endpoint)
+{
+    int epnum = EP_NUM(endpoint);
+    enum usb_dw_epdir epdir = (EP_DIR(endpoint) == DIR_IN) ?
+                              USB_DW_EPDIR_IN : USB_DW_EPDIR_OUT;
+
+    usb_dw_target_disable_irq();
+    usb_dw_flush_endpoint(epnum, epdir);
+    usb_dw_target_enable_irq();
+}
+
 void usb_drv_cancel_all_transfers()
 {
     usb_dw_target_disable_irq();
@@ -1770,6 +1948,52 @@ int usb_drv_get_frame_number()
     // The USB spec says a frame number is 11 bits. This way we get 1 frame per millisecond,
     // just like we're supposed to!
     return (DWC_DSTS >> 11) & 0x7FF;
+}
+
+void usb_drv_iso_in_open(int endpoint, int max_packet)
+{
+    int epnum = EP_NUM(endpoint);
+    usb_dw_target_disable_irq();
+    memset(&iso_in[epnum].st, 0, sizeof(iso_in[epnum].st));
+    usb_dw_iso_in_unlock(epnum);
+    iso_in[epnum].max_packet = 0;
+    /* The endpoint is idle here (stream not started yet), so its packet
+     * size field may be rewritten. */
+    if (max_packet > 0 && max_packet <= 1023
+        && !(DWC_DIEPCTL(epnum) & EPENA))
+    {
+        DWC_DIEPCTL(epnum) = (DWC_DIEPCTL(epnum) & ~0x7ff) | max_packet;
+        iso_in[epnum].max_packet = max_packet;
+    }
+    usb_dw_target_enable_irq();
+}
+
+void usb_drv_iso_in_get_stats(int endpoint, struct usb_drv_iso_in_stats *st)
+{
+    int epnum = EP_NUM(endpoint);
+    usb_dw_target_disable_irq();
+    *st = iso_in[epnum].st;
+    st->locked = iso_in[epnum].locked;
+    st->parity = iso_in[epnum].parity;
+    usb_dw_target_enable_irq();
+}
+
+unsigned int usb_drv_get_microframe(void)
+{
+    return (DWC_DSTS >> 8) & 0x3fff;
+}
+
+void usb_drv_get_hw_info(uint32_t info[4])
+{
+    info[0] = DWC_GSNPSID;
+    info[1] = DWC_GHWCFG2;
+    info[2] = DWC_GHWCFG3;
+    info[3] = DWC_GHWCFG4;
+}
+
+int usb_drv_get_iso_in_sent_count(void)
+{
+    return iso_in_sent_count;
 }
 
 int usb_drv_get_iisoixfr_count(void)

@@ -25,7 +25,9 @@
  * Relevant specifications are USB 2.0 and USB Audio Class 1.0.
  */
 
+#include <stdio.h>
 #include "string.h"
+#include "string-extra.h"
 #include "system.h"
 #include "usb_core.h"
 #include "usb_drv.h"
@@ -51,6 +53,7 @@
 
 /* #define LOGF_ENABLE */
 #include "logf.h"
+#include "carmode.h"
 
 /* Fixed-point conversion macros (signed Q16.16) */
 #define TO_16DOT16_FIXEDPT(val) ((int32_t)(val) * (1<<16))
@@ -617,6 +620,101 @@ static size_t source_pull_size;         /* total size of current buffer */
 static size_t source_pull_cursor;       /* bytes consumed from current buffer */
 static bool source_pull_mode = false;   /* true when USB ISR drives audio */
 
+/* Per-open timing, for the log line written when the stream closes. */
+static long source_open_tick;
+static unsigned long source_open_usec;
+static volatile long source_first_tick;
+static volatile unsigned long source_first_usec;
+static unsigned int source_open_uframe;
+#if CONFIG_CPU == S5L8702
+#define SOURCE_CLOCK_SWITCHES() system_clock_switches()
+#else
+#define SOURCE_CLOCK_SWITCHES() 0UL
+#endif
+static unsigned long source_open_clock_switches;
+static long source_open_cpu_freq;
+
+static inline unsigned long source_usec(void)
+{
+#ifdef USEC_TIMER
+    return USEC_TIMER;
+#else
+    return (unsigned long)current_tick * (1000000 / HZ);
+#endif
+}
+
+/* Tenths of a millisecond since the stream opened. The microsecond timer
+ * wraps after about 71 minutes, so long spans come from the tick count. */
+static unsigned long source_since_open(long tick, unsigned long usec)
+{
+    if (tick - source_open_tick < 3600 * HZ)
+        return (usec - source_open_usec) / 100;
+    return (unsigned long)(tick - source_open_tick) * (10000 / HZ);
+}
+
+/* Playback watchdog (pull mode). Audio is pulled from the mixer by the
+ * USB interrupt each time the host takes a packet, so a host that opens the
+ * stream and then stops polling would freeze playback. A tick task notices
+ * when no packet has gone out for SOURCE_WD_STALL_TICKS and then pulls and
+ * throws away audio at real-time rate until packets flow again.
+ *
+ * Context: the tick task and the USB interrupt are both plain IRQs and IRQs
+ * do not nest here, so the two never interleave. The stream is opened and
+ * closed from the USB thread; the watchdog cannot act in the first 100 ms
+ * after an open and does nothing once source_streaming is false. */
+#define SOURCE_WD_STALL_TICKS (HZ / 10)
+static bool source_wd_registered;
+static int source_wd_seen;          /* source_frames_sent at the last tick */
+static long source_wd_progress_tick;
+static bool source_wd_draining;
+static volatile int source_wd_stalls;       /* per open */
+static volatile unsigned long source_wd_ms; /* per open, audio thrown away */
+static unsigned char source_wd_scratch[TX_FRAME_SIZE];
+
+static int source_frame_bytes(void);
+static void source_fill_buffer(unsigned char *buf, int frame_bytes);
+
+static void source_wd_tick(void)
+{
+    if (!source_streaming || !source_pull_mode)
+        return;
+
+    int sent = source_frames_sent;
+    if (sent != source_wd_seen)
+    {
+        source_wd_seen = sent;
+        source_wd_progress_tick = current_tick;
+        source_wd_draining = false;
+        return;
+    }
+    if (TIME_BEFORE(current_tick,
+                    source_wd_progress_tick + SOURCE_WD_STALL_TICKS))
+        return;
+
+    if (!source_wd_draining)
+    {
+        source_wd_draining = true;
+        source_wd_stalls++;
+    }
+
+    /* One tick's worth of audio, in 1 ms pieces like the USB packets. */
+    int empty = source_underflow_count;
+    for (int i = 0; i < 1000 / HZ; i++)
+        source_fill_buffer(source_wd_scratch, source_frame_bytes());
+    source_underflow_count = empty; /* only count real packets */
+    source_fade_pos = 0;            /* fade in when packets resume */
+    source_wd_ms += 1000 / HZ;
+}
+
+/* STALL a class request, and say so in the Car mode log. */
+static void audio_stall(const struct usb_ctrlrequest* req)
+{
+    carmode_log("  audio driver -> STALL (type %02x req %02x wValue %04x "
+                "wIndex %04x wLength %d)", req->bRequestType, req->bRequest,
+                req->wValue, req->wIndex, req->wLength);
+    usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+}
+
 static void set_source_sampling_frequency(unsigned long f);
 
 /* DMA inhibit flag defined in pcm-s5l8702.c — prevents I2S DMA restart
@@ -1154,6 +1252,23 @@ static void usb_audio_start_source(void)
     usb_audio_sync_source_sampling_frequency();
 
     logf("usbaudio: start source (pull) at %lu Hz ep=0x%02X", hw_freq_sampr[as_source_freq_idx], EP_ISO_SOURCE_IN);
+    carmode_log("USB audio stream opened by host: %lu Hz, ep %02x, "
+                "%s speed", (unsigned long)hw_freq_sampr[as_source_freq_idx],
+                EP_ISO_SOURCE_IN, usb_drv_port_speed() ? "high" : "full");
+
+    source_open_tick = current_tick;
+    source_open_usec = source_usec();
+    source_open_uframe = usb_drv_get_microframe();
+    source_open_clock_switches = SOURCE_CLOCK_SWITCHES();
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    source_open_cpu_freq = cpu_frequency;
+#endif
+    usb_drv_iso_in_open(EP_ISO_SOURCE_IN, as_iso_audio_in_ep.wMaxPacketSize);
+    source_wd_seen = 0;
+    source_wd_progress_tick = current_tick;
+    source_wd_draining = false;
+    source_wd_stalls = 0;
+    source_wd_ms = 0;
 
     source_streaming = true;
     source_pull_mode = true;
@@ -1198,12 +1313,99 @@ static void usb_audio_start_source(void)
     tx_buf_idx = 0;
     tx_next_bytes = fb1;
     usb_drv_send_nonblocking(EP_ISO_SOURCE_IN, tx_buf[0], fb0);
+
+    if (!source_wd_registered)
+    {
+        /* tick_add_task() panics when the table is full; go without the
+         * watchdog rather than risk that. */
+        extern void (*tick_funcs[MAX_NUM_TICK_TASKS+1])(void);
+        int used = 0;
+        for (int i = 0; i < MAX_NUM_TICK_TASKS; i++)
+            if (tick_funcs[i])
+                used++;
+        if (used < MAX_NUM_TICK_TASKS)
+        {
+            source_wd_registered = true;
+            tick_add_task(source_wd_tick);
+        }
+        else
+            carmode_log("  no free tick task, playback watchdog is off");
+    }
 }
 
-static void usb_audio_stop_source(void)
+static void usb_audio_stop_source(bool unplugged)
 {
+    bool was_streaming = source_streaming;
+
     logf("usbaudio: stop source");
+    if (source_streaming)
+    {
+        struct usb_drv_iso_in_stats st;
+        unsigned long open_t = source_since_open(current_tick, source_usec());
+        unsigned int uframe = usb_drv_get_microframe();
+        int sent = source_frames_sent;
+        char first[24];
+
+        usb_drv_iso_in_get_stats(EP_ISO_SOURCE_IN, &st);
+        if (sent > 0)
+        {
+            unsigned long t = source_since_open(source_first_tick,
+                                                source_first_usec);
+            snprintf(first, sizeof(first), "%lu.%lu ms", t / 10, t % 10);
+        }
+        else
+            strlcpy(first, "none", sizeof(first));
+
+        carmode_log("USB audio stream closed by host: open %lu.%lu ms, "
+                    "first packet %s, %d packets sent, %d empty, %s speed",
+                    open_t / 10, open_t % 10, first, sent,
+                    source_underflow_count,
+                    usb_drv_port_speed() ? "high" : "full");
+        carmode_log("  driver: %lu sent, %lu incomplete, %lu parity flips, "
+                    "%lu lock drops, %s, parity %s",
+                    (unsigned long)st.sent, (unsigned long)st.incomplete,
+                    (unsigned long)st.flips, (unsigned long)st.lock_drops,
+                    st.locked ? "locked" : "not locked",
+                    st.parity ? "odd" : "even");
+        carmode_log("  evidence: NAK bit seen %lu times, IN-token-empty-FIFO "
+                    "bit %lu times, endpoint ints seen %08lx, "
+                    "microframe %u at open, %u at close",
+                    (unsigned long)st.nak_seen,
+                    (unsigned long)st.ittxfe_seen,
+                    (unsigned long)st.epint_seen,
+                    source_open_uframe, uframe);
+        carmode_log("  largest transfer %lu bytes (limit %d), %lu cut down",
+                    (unsigned long)st.max_xfer,
+                    (int)as_iso_audio_in_ep.wMaxPacketSize,
+                    (unsigned long)st.oversize);
+        carmode_log("  timing: packet gaps of 8 microframes %lu, fewer %lu, "
+                    "more %lu; microframe-in-frame first %d, last %d; "
+                    "endpoint flushes while open %lu",
+                    (unsigned long)st.gap_eq8, (unsigned long)st.gap_lt8,
+                    (unsigned long)st.gap_gt8, st.first_uf, st.last_uf,
+                    (unsigned long)st.flushes);
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+        carmode_log("  clock switches while open: %lu (CPU %ld MHz at open, "
+                    "%ld MHz at close)",
+                    SOURCE_CLOCK_SWITCHES() - source_open_clock_switches,
+                    source_open_cpu_freq / 1000000, cpu_frequency / 1000000);
+#else
+        carmode_log("  clock switches while open: %lu",
+                    SOURCE_CLOCK_SWITCHES() - source_open_clock_switches);
+#endif
+        if (source_wd_stalls)
+            carmode_log("  watchdog: host stopped taking packets %d time(s); "
+                        "%lu ms of audio discarded to keep playback moving",
+                        source_wd_stalls, source_wd_ms);
+    }
     source_streaming = false;
+    if (source_wd_registered)
+    {
+        tick_remove_task(source_wd_tick);
+        source_wd_registered = false;
+    }
+    if (was_streaming)
+        usb_drv_abort_transfer(EP_ISO_SOURCE_IN);
 
     if (source_pull_mode)
     {
@@ -1234,8 +1436,17 @@ static void usb_audio_stop_source(void)
 #endif
 
     /* Pause playback so music doesn't continue through the internal
-     * DAC/headphones after the dock disconnects or powers off. */
-    audio_pause();
+     * DAC/headphones after the dock disconnects or powers off. A car
+     * closes the stream on its own (it probes it on connect), and a
+     * pause there is reported back to it as the user pausing. */
+    if (!carmode_is_car() || (unplugged && was_streaming))
+        audio_pause();
+    else if (was_streaming)
+    {
+        /* Restart I2S output, or playback stalls waiting for it. */
+        mixer_channel_play_pause(PCM_MIXER_CHAN_PLAYBACK, false);
+        mixer_channel_play_pause(PCM_MIXER_CHAN_PLAYBACK, true);
+    }
 }
 
 int usb_audio_set_interface(int intf, int alt)
@@ -1263,7 +1474,7 @@ int usb_audio_set_interface(int intf, int alt)
         if(usb_as_source_intf_alt == 1)
             usb_audio_start_source();
         else
-            usb_audio_stop_source();
+            usb_audio_stop_source(false);
         logf("usbaudio: use source alternate %d", alt);
 
         return 0;
@@ -1329,7 +1540,7 @@ static bool usb_audio_as_ctrldata_endpoint_request(struct usb_ctrlrequest* req, 
             if(req->wLength != 3)
             {
                 logf("usbaudio: bad length for SET_CUR");
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                audio_stall(req);
                 return true;
             }
             logf("usbaudio: SET_CUR sampling freq");
@@ -1346,7 +1557,7 @@ static bool usb_audio_as_ctrldata_endpoint_request(struct usb_ctrlrequest* req, 
                     /* ... other validation? */
 
                 if (error)
-                    usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                    audio_stall(req);
                 else
                     usb_drv_control_response(USB_CONTROL_RECEIVE, usb_buffer, 3);
 
@@ -1357,7 +1568,7 @@ static bool usb_audio_as_ctrldata_endpoint_request(struct usb_ctrlrequest* req, 
             if(req->wLength != 3)
             {
                 logf("usbaudio: bad length for GET_CUR");
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                audio_stall(req);
                 return true;
             }
             logf("usbaudio: GET_CUR sampling freq");
@@ -1368,6 +1579,8 @@ static bool usb_audio_as_ctrldata_endpoint_request(struct usb_ctrlrequest* req, 
 
         default:
             logf("usbaudio: unhandled ep req 0x%x", req->bRequest);
+            carmode_log("  audio: endpoint request %02x not handled, "
+                        "no reply sent", req->bRequest);
     }
 
     return true;
@@ -1387,7 +1600,7 @@ static bool usb_audio_source_endpoint_request(struct usb_ctrlrequest* req, void 
         case USB_AC_SET_CUR:
             if(req->wLength != 3)
             {
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                audio_stall(req);
                 return true;
             }
             if (reqdata) {
@@ -1403,7 +1616,7 @@ static bool usb_audio_source_endpoint_request(struct usb_ctrlrequest* req, void 
         case USB_AC_GET_CUR:
             if(req->wLength != 3)
             {
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                audio_stall(req);
                 return true;
             }
             encode3(usb_buffer, hw_freq_sampr[as_source_freq_idx]);
@@ -1412,6 +1625,8 @@ static bool usb_audio_source_endpoint_request(struct usb_ctrlrequest* req, void 
 
         default:
             logf("usbaudio: unhandled source ep req 0x%x", req->bRequest);
+            carmode_log("  audio: endpoint request %02x not handled, "
+                        "no reply sent", req->bRequest);
     }
 
     return true;
@@ -1593,7 +1808,7 @@ static bool usb_audio_set_get_feature_unit(struct usb_ctrlrequest* req, void *re
         if(!handled)
         {
             logf("usbaudio: unhandled get control 0x%x selector 0x%x of feature unit", cmd, selector);
-            usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+            audio_stall(req);
             return true;
         }
 
@@ -1640,7 +1855,7 @@ static bool usb_audio_set_get_feature_unit(struct usb_ctrlrequest* req, void *re
             if(!handled)
             {
                 logf("usbaudio: unhandled set control 0x%x selector 0x%x of feature unit", cmd, selector);
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                audio_stall(req);
                 return true;
             }
 
@@ -1656,7 +1871,7 @@ static bool usb_audio_set_get_feature_unit(struct usb_ctrlrequest* req, void *re
             bool error = false;
 
             if (error)
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                audio_stall(req);
             else
                 usb_drv_control_response(USB_CONTROL_RECEIVE, usb_buffer, 3);
 
@@ -1705,8 +1920,17 @@ static bool usb_audio_interface_request(struct usb_ctrlrequest* req, void *reqda
 
 bool usb_audio_control_request(struct usb_ctrlrequest* req, void *reqdata, unsigned char* dest)
 {
-    (void) reqdata;
     (void) dest;
+
+    /* Second pass of a class write: log what the host sent. */
+    if (reqdata && !(req->bRequestType & USB_DIR_IN)
+        && (req->bRequestType & USB_TYPE_MASK) == USB_TYPE_CLASS)
+    {
+        char tag[64];
+        snprintf(tag, sizeof(tag), "  audio class write req %02x wValue %04x "
+                 "wIndex %04x data", req->bRequest, req->wValue, req->wIndex);
+        carmode_log_hex(tag, reqdata, MIN(req->wLength, 16));
+    }
 
     switch(req->bRequestType & USB_RECIP_MASK)
     {
@@ -1759,7 +1983,7 @@ void usb_audio_disconnect(void)
         return;
 
     usb_audio_stop_playback();
-    usb_audio_stop_source();
+    usb_audio_stop_source(true);
     usb_audio_free_buf();
     usbaudio_active = false;
 }
@@ -1964,6 +2188,11 @@ bool usb_audio_fast_transfer_complete(int ep, int dir, int status, int length)
         source_fill_buffer(tx_buf[tx_buf_idx], tx_next_bytes);
 
         tx_buf_idx = next;
+        if (source_frames_sent == 0)
+        {
+            source_first_tick = current_tick;
+            source_first_usec = source_usec();
+        }
         source_frames_sent++;
         retval = true;
     }
