@@ -22,6 +22,7 @@
 #include "thread.h"
 #include "kernel.h"
 #include "string.h"
+#include <stdio.h>
 #include "panic.h"
 /* #define LOGF_ENABLE */
 #include "logf.h"
@@ -31,6 +32,7 @@
 #include "usb_drv.h"
 #include "usb_core.h"
 #include "usb_class_driver.h"
+#include "carmode.h"
 
 #if defined(USB_ENABLE_STORAGE)
 #include "usb_storage.h"
@@ -99,8 +101,13 @@ static struct usb_device_descriptor __attribute__((aligned(2)))
     .bDeviceSubClass    = 0,
     .bDeviceProtocol    = 0,
     .bMaxPacketSize0    = 64,
+#ifdef HAVE_CARMODE
+    .idVendor           = CARMODE_DRIVE_VID,
+    .idProduct          = CARMODE_DRIVE_PID,
+#else
     .idVendor           = USB_VENDOR_ID,
     .idProduct          = USB_PRODUCT_ID,
+#endif
     .bcdDevice          = 0x0310,
     .iManufacturer      = 0,
     .iProduct           = 0,
@@ -121,7 +128,7 @@ static struct usb_config_descriptor __attribute__((aligned(2)))
     .bMaxPower           = (USB_MAX_CURRENT + 1) / 2, /* In 2mA units */
 };
 
-static const struct usb_qualifier_descriptor __attribute__((aligned(2)))
+static struct usb_qualifier_descriptor __attribute__((aligned(2)))
                                              qualifier_descriptor =
 {
     .bLength            = sizeof(struct usb_qualifier_descriptor),
@@ -143,6 +150,26 @@ USB_STRING_INITIALIZER(u"Rockbox media player");
 static struct usb_string_descriptor usb_string_iSerial =
 USB_STRING_INITIALIZER(u"00000000000000000000000000000000000000000");
 
+#ifdef HAVE_CARMODE
+static const struct usb_string_descriptor usb_string_apple =
+USB_STRING_INITIALIZER(u"Apple Inc.");
+
+static const struct usb_string_descriptor usb_string_ipod =
+USB_STRING_INITIALIZER(u"iPod");
+
+static const struct usb_string_descriptor usb_string_iphone =
+USB_STRING_INITIALIZER(u"iPhone");
+
+/* bcdUSB 2.10 needs a BOS: one USB 2.0 Extension capability, no LPM. */
+static const unsigned char usb_bos_descriptor[12] =
+{
+    0x05, USB_DT_BOS, 0x0c, 0x00, 0x01,
+    0x07, 0x10, 0x02, 0x00, 0x00, 0x00, 0x00,
+};
+
+static bool car_mode = false;
+#endif
+
 /* Generic for all targets */
 
 /* this is stringid #0: languages supported */
@@ -162,6 +189,8 @@ static int usb_address = 0;
 static int usb_config = 0;
 static bool initialized = false;
 static volatile bool bus_reset_pending = false;
+/* Counted in the interrupt, logged later from the USB thread. */
+static volatile int bus_reset_count = 0;
 static enum { DEFAULT, ADDRESS, CONFIGURED } usb_state;
 
 #ifdef HAVE_USB_CHARGING_ENABLE
@@ -349,6 +378,12 @@ static void usb_core_control_request_handler(struct usb_ctrlrequest* req, void* 
 
 static unsigned char response_data[256] USB_DEVBSS_ATTR;
 
+static void core_stall(void)
+{
+    carmode_log("  -> STALL");
+    usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+}
+
 #define is_active(driver) ((driver).enabled && (driver).config == usb_config)
 #define has_if(driver, interface) ((interface) >= (driver).first_interface && (interface) < (driver).last_interface)
 
@@ -526,6 +561,80 @@ void usb_core_init(void)
 #endif
     logf("usb_core_init() finished");
 }
+
+#if defined(HAVE_CARMODE) && defined(HAVE_ADJUSTABLE_CPU_FREQ) && \
+    defined(USB_ENABLE_AUDIO) && CONFIG_CPU == S5L8702
+/* While the Car mode audio/iAP configuration is active the CPU stays
+ * boosted. A boost or unboost changes the bus clock (HCLK 54 <-> 108 MHz)
+ * under the running USB core, and at high speed that corrupts packets on
+ * the wire. Thread context only (cpu_boost takes a mutex). */
+#define CARMODE_CLOCK_HOLD
+static bool carmode_clock_held;
+static unsigned long carmode_clock_switches0;
+
+static void carmode_hold_clock(bool hold)
+{
+    if(hold == carmode_clock_held)
+        return;
+    carmode_clock_held = hold;
+    if(hold) {
+        cpu_boost(true);
+        carmode_clock_switches0 = system_clock_switches();
+        carmode_log("  clock held (CPU boosted) while this configuration "
+                    "is active");
+    } else {
+        carmode_log("clock released; clock switches while held: %lu",
+                    system_clock_switches() - carmode_clock_switches0);
+        cpu_boost(false);
+    }
+}
+#endif
+
+#ifdef HAVE_CARMODE
+/* Pick the USB identity and configuration layout for the next connection.
+ * Must be called before usb_attach(), while no host is talking to us. */
+void usb_core_set_identity(int usb_mode, int identity)
+{
+    bool car_only;
+
+    car_mode = usb_mode == CARMODE_USB_CAR;
+    car_only = car_mode && identity == CARMODE_ID_CAR_ONLY;
+
+    device_descriptor.bcdUSB = car_mode ? 0x0210 : 0x0200;
+    device_descriptor.idVendor = car_mode ? CARMODE_APPLE_VID
+                                          : CARMODE_DRIVE_VID;
+    if (!car_mode)
+        device_descriptor.idProduct = CARMODE_DRIVE_PID;
+    else if (identity == CARMODE_ID_IPHONE)
+        device_descriptor.idProduct = CARMODE_IPHONE_PID;
+    else
+        device_descriptor.idProduct = CARMODE_IPOD_PID;
+    device_descriptor.bcdDevice =
+        (car_mode && identity == CARMODE_ID_IPHONE) ? 0x0701 : 0x0310;
+    device_descriptor.iManufacturer =
+        car_mode ? USB_STRING_INDEX_MANUFACTURER : 0;
+    device_descriptor.iProduct = car_mode ? USB_STRING_INDEX_PRODUCT : 0;
+    device_descriptor.bNumConfigurations = car_only ? 1 : NUM_CONFIGS;
+    qualifier_descriptor.bNumConfigurations = car_only ? 1 : NUM_CONFIGS;
+
+#ifdef USB_ENABLE_AUDIO
+    drivers[USB_DRIVER_AUDIO].config = car_only ? 1 : 2;
+#if USB_NUM_ENDPOINTS > 3
+    /* Car mode: ask only for the audio source endpoint. It then gets the
+     * first IN endpoint (0x81) and the iAP HID the next one (0x83), the
+     * numbers a real iPod uses. The two sink endpoints are never in the
+     * descriptors anyway. Drive mode keeps the full table. */
+    usb_audio_ep_allocs[0].ep = 0;
+    usb_audio_ep_allocs[1].ep = 0;
+    drivers[USB_DRIVER_AUDIO].ep_allocs =
+        car_mode ? &usb_audio_ep_allocs[2] : usb_audio_ep_allocs;
+    drivers[USB_DRIVER_AUDIO].ep_allocs_size =
+        car_mode ? 1 : ARRAYLEN(usb_audio_ep_allocs);
+#endif
+#endif
+    drivers[USB_DRIVER_IAP_HID].config = car_only ? 1 : 2;
+}
+#endif
 
 void usb_core_exit(void)
 {
@@ -757,7 +866,7 @@ static void control_request_handler_drivers(struct usb_ctrlrequest* req, void* r
         /* nope. flag error */
         logf("bad req 0x%x:0x%x:0x%x:0x%x:0x%x", req->bRequestType,req->bRequest,
             req->wValue, req->wIndex, req->wLength);
-        usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+        core_stall();
     }
 }
 
@@ -818,6 +927,19 @@ static void request_handler_device_get_descriptor(struct usb_ctrlrequest* req, v
         } break;
         case USB_DT_STRING:
             logf("STRING %d", index);
+#ifdef HAVE_CARMODE
+            if(car_mode && index == USB_STRING_INDEX_MANUFACTURER) {
+                size = usb_string_apple.bLength;
+                ptr = &usb_string_apple;
+                break;
+            }
+            if(car_mode && index == USB_STRING_INDEX_PRODUCT) {
+                ptr = carmode_identity() == CARMODE_ID_IPHONE ?
+                      &usb_string_iphone : &usb_string_ipod;
+                size = ((const struct usb_string_descriptor*)ptr)->bLength;
+                break;
+            }
+#endif
             if((unsigned)index < USB_STRING_INDEX_MAX) {
                 size = usb_strings[index]->bLength;
                 ptr = usb_strings[index];
@@ -841,6 +963,17 @@ static void request_handler_device_get_descriptor(struct usb_ctrlrequest* req, v
             size = sizeof(struct usb_qualifier_descriptor);
             break;
 
+#ifdef HAVE_CARMODE
+        case USB_DT_BOS:
+            if(car_mode) {
+                ptr = usb_bos_descriptor;
+                size = sizeof(usb_bos_descriptor);
+                break;
+            }
+            control_request_handler_drivers(req, reqdata);
+            return;
+#endif
+
         default:
             logf("ctrl desc.");
             control_request_handler_drivers(req, reqdata);
@@ -856,16 +989,40 @@ static void request_handler_device_get_descriptor(struct usb_ctrlrequest* req, v
 
         usb_drv_control_response(USB_CONTROL_ACK, response_data, length);
     } else {
-        usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+        core_stall();
     }
 }
 
 static void usb_core_do_set_addr(uint8_t address)
 {
     logf("usb_core: SET_ADR %d", address);
+    carmode_log("SET_ADDRESS %d", address);
     usb_address = address;
     usb_state = ADDRESS;
 }
+
+#ifdef HAVE_CARMODE
+#define CARMODE_DISK_GRANT 0x100
+static struct timeout carmode_disk_tmo;
+
+static int carmode_disk_tmo_cb(struct timeout *tmo)
+{
+    usb_signal_notify(USB_NOTIFY_SET_CONFIG, CARMODE_DISK_GRANT | tmo->data);
+    return 0;
+}
+
+static void carmode_disk_grant(int config)
+{
+    if(config != usb_config || usb_config == 0)
+        return;
+    carmode_log("car stayed on config %d: disk to host, Rockbox pauses",
+                config);
+    if(!usb_exclusive_storage()) {
+        usb_release_exclusive_storage();
+        usb_request_exclusive_storage();
+    }
+}
+#endif
 
 static int usb_core_do_set_config(uint8_t new_config)
 {
@@ -892,7 +1049,14 @@ static int usb_core_do_set_config(uint8_t new_config)
         memset(ep_data, 0, sizeof(ep_data));
     }
 
+    carmode_log("SET_CONFIGURATION %d (was %d)", new_config, usb_config);
     usb_config = new_config;
+#ifdef CARMODE_CLOCK_HOLD
+    /* Take the hold before the endpoints of the audio configuration come
+     * up; give it back once they are down. */
+    carmode_hold_clock(usb_config != 0 && carmode_is_car()
+                       && is_active(drivers[USB_DRIVER_AUDIO]));
+#endif
     usb_state = usb_config == 0 ? ADDRESS : CONFIGURED;
 
     bool require_exclusive = false;
@@ -908,6 +1072,39 @@ static int usb_core_do_set_config(uint8_t new_config)
         }
     }
 
+    if(usb_config != 0)
+        carmode_log("config %d active: %s", usb_config,
+                    require_exclusive ? "disk config"
+                                      : "Rockbox keeps running");
+#if defined(HAVE_CARMODE) && defined(USB_ENABLE_AUDIO) && \
+    defined(USB_ENABLE_IAP_HID)
+    if(usb_config != 0 && is_active(drivers[USB_DRIVER_AUDIO])
+       && is_active(drivers[USB_DRIVER_IAP_HID])) {
+        const struct usb_class_driver* a = &drivers[USB_DRIVER_AUDIO];
+        carmode_log("  endpoints: audio in %02x, iAP HID in %02x",
+                    a->ep_allocs[a->ep_allocs_size - 1].ep,
+                    drivers[USB_DRIVER_IAP_HID].ep_allocs[0].ep);
+#if CONFIG_USBOTG == USBOTG_DESIGNWARE
+        uint32_t hw[4];
+        usb_drv_get_hw_info(hw);
+        carmode_log("  USB core: GSNPSID %08lx GHWCFG2 %08lx GHWCFG3 %08lx "
+                    "GHWCFG4 %08lx", (unsigned long)hw[0],
+                    (unsigned long)hw[1], (unsigned long)hw[2],
+                    (unsigned long)hw[3]);
+#endif
+    }
+#endif
+#ifdef HAVE_CARMODE
+    /* The car takes the disk config for a moment before the iPod one;
+     * handing the disk over would stop playback, so wait a little. */
+    timeout_cancel(&carmode_disk_tmo);
+    if(require_exclusive && carmode_is_car()) {
+        carmode_log("  disk held back 3 s (car normally moves on)");
+        timeout_register(&carmode_disk_tmo, carmode_disk_tmo_cb, HZ*3,
+                         usb_config);
+        usb_release_exclusive_storage();
+    } else
+#endif
     if(require_exclusive) {
         if(!usb_exclusive_storage()) {
             usb_release_exclusive_storage();
@@ -949,7 +1146,7 @@ static void request_handler_device(struct usb_ctrlrequest* req, void* reqdata)
             if(usb_core_do_set_config(req->wValue) == 0) {
                 usb_drv_control_response(USB_CONTROL_ACK, NULL, 0);
             } else {
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                core_stall();
             }
             break;
         case USB_REQ_SET_ADDRESS:
@@ -972,7 +1169,7 @@ static void request_handler_device(struct usb_ctrlrequest* req, void* reqdata)
                 usb_drv_control_response(USB_CONTROL_ACK, NULL, 0);
                 usb_drv_set_test_mode(mode);
             } else {
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                core_stall();
             }
             break;
         case USB_REQ_GET_STATUS:
@@ -989,6 +1186,16 @@ static void request_handler_device(struct usb_ctrlrequest* req, void* reqdata)
              * when usb_config is still 0 and no driver is "active" yet. */
             bool handled = false;
             int i;
+#ifdef HAVE_CARMODE
+            /* iAP2 hosts read vendor request 0x53; answer with zeros. */
+            if(car_mode && req->bRequestType == 0xc0 && req->bRequest == 0x53) {
+                int len = MIN(req->wLength, 4);
+                memset(response_data, 0, 4);
+                carmode_log("  vendor 0x53 read, answered %d zero bytes", len);
+                usb_drv_control_response(USB_CONTROL_ACK, response_data, len);
+                break;
+            }
+#endif
             for(i = 0; i < USB_NUM_DRIVERS; i++) {
                 if(drivers[i].enabled && drivers[i].control_request != NULL &&
                    drivers[i].control_request(req, reqdata, response_data)) {
@@ -998,7 +1205,7 @@ static void request_handler_device(struct usb_ctrlrequest* req, void* reqdata)
             }
             if(!handled) {
                 logf("bad req:desc %d:%d", req->bRequest, req->wValue);
-                usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+                core_stall();
             }
             break;
         }
@@ -1023,7 +1230,7 @@ static void request_handler_interface_standard(struct usb_ctrlrequest* req, void
         case USB_REQ_SET_FEATURE:
             /* TODO: These used to be ignored (erroneously).
              * Should they be passed to the drivers instead? */
-            usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+            core_stall();
             break;
         default:
             control_request_handler_drivers(req, reqdata);
@@ -1047,7 +1254,7 @@ static void request_handler_interface(struct usb_ctrlrequest* req, void* reqdata
             break;
         default:
             logf("bad req:desc %d", req->bRequest);
-            usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+            core_stall();
             break;
     }
 }
@@ -1068,7 +1275,7 @@ static void request_handler_endpoint_drivers(struct usb_ctrlrequest* req, void* 
         /* nope. flag error */
         logf("bad req 0x%x:0x%x:0x%x:0x%x:0x%x", req->bRequestType,req->bRequest,
              req->wValue, req->wIndex, req->wLength);
-        usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+        core_stall();
     }
 }
 
@@ -1116,10 +1323,56 @@ static void request_handler_endpoint(struct usb_ctrlrequest* req, void* reqdata)
         case USB_TYPE_VENDOR:
         default:
             logf("bad req:desc %d", req->bRequest);
-            usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+            core_stall();
             break;
     }
 }
+
+#ifdef HAVE_CARMODE
+static const char* describe_request(const struct usb_ctrlrequest* req)
+{
+    static char buf[32];
+    int type = req->bRequestType & USB_TYPE_MASK;
+
+    if(type == USB_TYPE_VENDOR)
+        return " (vendor)";
+    if(type == USB_TYPE_CLASS) {
+        switch(req->bRequest) {
+            case 0x01: return " (class GET_REPORT/GET_CUR)";
+            case 0x09: return " (HID SET_REPORT)";
+            case 0x0a: return " (HID SET_IDLE)";
+            default:   return " (class)";
+        }
+    }
+    switch(req->bRequest) {
+        case USB_REQ_GET_DESCRIPTOR:
+            switch(req->wValue >> 8) {
+                case USB_DT_DEVICE: return " GET_DESC device";
+                case USB_DT_CONFIG: return " GET_DESC config";
+                case USB_DT_STRING: return " GET_DESC string";
+                case USB_DT_DEVICE_QUALIFIER: return " GET_DESC qualifier";
+                case USB_DT_OTHER_SPEED_CONFIG: return " GET_DESC other speed";
+                case USB_DT_BOS: return " GET_DESC BOS";
+                case 0x22: return " GET_DESC HID report";
+                default: break;
+            }
+            snprintf(buf, sizeof(buf), " GET_DESC type 0x%02x",
+                     req->wValue >> 8);
+            return buf;
+        case USB_REQ_SET_ADDRESS: return " SET_ADDRESS";
+        case USB_REQ_SET_CONFIGURATION: return " SET_CONFIGURATION";
+        case USB_REQ_GET_CONFIGURATION: return " GET_CONFIGURATION";
+        case USB_REQ_SET_INTERFACE: return " SET_INTERFACE (alt, intf)";
+        case USB_REQ_GET_INTERFACE: return " GET_INTERFACE";
+        case USB_REQ_GET_STATUS: return " GET_STATUS";
+        case USB_REQ_CLEAR_FEATURE: return " CLEAR_FEATURE";
+        case USB_REQ_SET_FEATURE: return " SET_FEATURE";
+        default: return "";
+    }
+}
+#else
+#define describe_request(req) ""
+#endif
 
 /* Handling USB requests starts here */
 static void usb_core_control_request_handler(struct usb_ctrlrequest* req, void* reqdata)
@@ -1131,6 +1384,14 @@ static void usb_core_control_request_handler(struct usb_ctrlrequest* req, void* 
         usb_charging_maxcurrent_change(usb_charging_maxcurrent());
     }
 #endif
+    if(bus_reset_count) {
+        carmode_log("bus reset (x%d)", bus_reset_count);
+        bus_reset_count = 0;
+    }
+    carmode_log("SETUP %02x %02x %04x %04x %u%s", req->bRequestType,
+                req->bRequest, req->wValue, req->wIndex, req->wLength,
+                describe_request(req));
+
     if(usb_state == DEFAULT) {
         set_serial_descriptor();
         usb_core_set_serial_function_id();
@@ -1150,7 +1411,7 @@ static void usb_core_control_request_handler(struct usb_ctrlrequest* req, void* 
             break;
         default:
             logf("unsupported recipient");
-            usb_drv_control_response(USB_CONTROL_STALL, NULL, 0);
+            core_stall();
             break;
     }
 }
@@ -1168,6 +1429,7 @@ static void do_bus_reset(void) {
 void usb_core_bus_reset(void)
 {
     logf("usb_core: bus reset");
+    bus_reset_count++;
     if(bus_reset_pending) {
         return;
     }
@@ -1225,6 +1487,12 @@ void usb_core_handle_notify(long id, intptr_t data)
             usb_core_do_set_addr(data);
             break;
         case USB_NOTIFY_SET_CONFIG:
+#ifdef HAVE_CARMODE
+            if(data & CARMODE_DISK_GRANT) {
+                carmode_disk_grant(data & 0xff);
+                break;
+            }
+#endif
             usb_core_do_set_config(data);
             break;
         case USB_NOTIFY_BUS_RESET:

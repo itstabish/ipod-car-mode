@@ -17167,3 +17167,101 @@
     lcd_color: "Dynamic Colors"
   </voice>
 </phrase>
+<phrase>
+  id: LANG_CARMODE_USB_MODE
+  desc: in settings_menu, car mode
+  user: core
+  <source>
+    *: "USB Connection"
+  </source>
+  <dest>
+    *: "USB Connection"
+  </dest>
+  <voice>
+    *: "USB Connection"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_CARMODE_DRIVE
+  desc: in settings_menu, car mode
+  user: core
+  <source>
+    *: "Drive"
+  </source>
+  <dest>
+    *: "Drive"
+  </dest>
+  <voice>
+    *: "Drive"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_CARMODE_CAR
+  desc: in settings_menu, car mode
+  user: core
+  <source>
+    *: "Car"
+  </source>
+  <dest>
+    *: "Car"
+  </dest>
+  <voice>
+    *: "Car"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_CARMODE_IDENTITY
+  desc: in settings_menu, car mode
+  user: core
+  <source>
+    *: "Car USB Identity"
+  </source>
+  <dest>
+    *: "Car USB Identity"
+  </dest>
+  <voice>
+    *: "Car USB Identity"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_CARMODE_ID_IPOD
+  desc: in settings_menu, car mode
+  user: core
+  <source>
+    *: "iPod"
+  </source>
+  <dest>
+    *: "iPod"
+  </dest>
+  <voice>
+    *: "iPod"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_CARMODE_ID_IPHONE
+  desc: in settings_menu, car mode
+  user: core
+  <source>
+    *: "iPhone"
+  </source>
+  <dest>
+    *: "iPhone"
+  </dest>
+  <voice>
+    *: "iPhone"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_CARMODE_ID_CAR_ONLY
+  desc: in settings_menu, car mode
+  user: core
+  <source>
+    *: "Car Only"
+  </source>
+  <dest>
+    *: "Car Only"
+  </dest>
+  <voice>
+    *: "Car Only"
+  </voice>
+</phrase>

@@ -38,6 +38,7 @@
 #include "panic.h"
 #include "menu.h"
 #include "usb.h"
+#include "carmode.h"
 #include "wifi.h"
 #include "powermgmt.h"
 #include "adc.h"
@@ -735,6 +736,9 @@ static void init(void)
     CHART(">settings_apply(true)");
     settings_apply(true);
     CHART("<settings_apply(true)");
+#ifdef HAVE_CARMODE
+    carmode_init();
+#endif
 #ifdef HAVE_DIRCACHE
     CHART(">init_dircache(false)");
     init_dircache(false);

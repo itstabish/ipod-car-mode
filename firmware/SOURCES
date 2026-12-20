@@ -32,6 +32,9 @@ target/hosted/debug-hosted.c
 #endif
 system.c
 usb.c
+#ifndef BOOTLOADER
+carmode.c
+#endif
 #if defined(ROCKBOX_HAS_LOGF) || defined(ROCKBOX_HAS_LOGDISKF)
 logf.c
 #endif /* ROCKBOX_HAS_LOGF */
@@ -960,6 +963,10 @@ usbstack/usb_audio.c
 #endif
 #ifdef USB_ENABLE_IAP_HID
 usbstack/usb_iap_hid.c
+#ifndef BOOTLOADER
+usbstack/iap2/iap2_core.c
+usbstack/iap2/iap2_rockbox.c
+#endif
 #endif
 #ifdef USB_ENABLE_CHARGING_ONLY
 usbstack/usb_charging_only.c

@@ -366,6 +366,10 @@ MENUITEM_SETTING(usb_keypad_mode, &global_settings.usb_keypad_mode, NULL);
 #ifdef USB_ENABLE_AUDIO
 MENUITEM_SETTING(usb_audio, &global_settings.usb_audio, NULL);
 #endif
+#ifdef USB_ENABLE_IAP_HID
+MENUITEM_SETTING(carmode_usb_mode, &global_settings.carmode_usb_mode, NULL);
+MENUITEM_SETTING(carmode_identity, &global_settings.carmode_identity, NULL);
+#endif
 #if defined(USB_ENABLE_STORAGE) && defined(HAVE_MULTIDRIVE)
 MENUITEM_SETTING(usb_skip_first_drive, &global_settings.usb_skip_first_drive, NULL);
 #endif
@@ -466,6 +470,10 @@ MAKE_MENU(system_menu, ID2P(LANG_SYSTEM),
 #endif
 #ifdef USB_ENABLE_AUDIO
             &usb_audio,
+#endif
+#ifdef USB_ENABLE_IAP_HID
+            &carmode_usb_mode,
+            &carmode_identity,
 #endif
 #if defined(USB_ENABLE_STORAGE) && defined(HAVE_MULTIDRIVE)
             &usb_skip_first_drive,

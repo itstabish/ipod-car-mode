@@ -63,6 +63,9 @@ tagtree.c
 #endif
 filetree.c
 #ifdef IPOD_ACCESSORY_PROTOCOL
+#ifdef USB_ENABLE_IAP_HID
+carmode_iap2.c
+#endif
 iap/iap-core.c
 iap/iap-artwork.c
 iap/iap-lingo0.c

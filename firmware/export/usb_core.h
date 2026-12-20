@@ -57,6 +57,8 @@ void usb_core_legacy_control_request(struct usb_ctrlrequest* req);
 void usb_core_transfer_complete(int endpoint,int dir,int status,int length);
 void usb_core_bus_reset(void);
 void usb_core_enable_driver(int driver,bool enabled);
+/* Car mode: identity and config layout for the next connection */
+void usb_core_set_identity(int usb_mode, int identity);
 bool usb_core_driver_enabled(int driver);
 #ifdef HAVE_USBSTACK
 void usb_core_handle_transfer_completion(

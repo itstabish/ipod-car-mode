@@ -35,6 +35,10 @@
 #include "usb_class_driver.h"
 #include "usb_ch9.h"
 #include "iap.h"
+#include "carmode.h"
+#ifdef HAVE_CARMODE
+#include "iap2/iap2_rockbox.h"
+#endif
 
 /* #define LOGF_ENABLE */
 #include "logf.h"
@@ -566,6 +570,41 @@ static void iap_hid_process_rx(const unsigned char *data, int len)
     }
 }
 
+#ifdef HAVE_CARMODE
+/* Send one complete iAP2 HID IN report. Runs on the iAP2 thread, so it may
+ * wait for the previous report to finish (completions arrive on the USB
+ * thread). */
+void usb_iap_hid_carmode_send_report(const uint8_t *report, int len)
+{
+    if (len > (int)sizeof(tx_buf))
+    {
+        carmode_log("HID IN report of %d bytes too long, not sent", len);
+        return;
+    }
+
+    mutex_lock(&tx_frame_lock);
+    if (semaphore_wait(&tx_complete_sem, HZ/5) == OBJ_WAIT_TIMEDOUT)
+    {
+        carmode_log("HID IN timeout (host not polling), report dropped");
+        mutex_unlock(&tx_frame_lock);
+        return;
+    }
+    if (!iap_hid_active)
+    {
+        semaphore_release(&tx_complete_sem);
+        mutex_unlock(&tx_frame_lock);
+        return;
+    }
+    memcpy(tx_buf, report, len);
+    if (usb_drv_send_nonblocking(EP_IAP_HID_IN, tx_buf, len) < 0)
+    {
+        carmode_log("HID IN rejected by driver");
+        semaphore_release(&tx_complete_sem);
+    }
+    mutex_unlock(&tx_frame_lock);
+}
+#endif
+
 /* ===== USB Class Driver Interface ===== */
 
 void usb_iap_hid_init(void)
@@ -605,7 +644,11 @@ int usb_iap_hid_get_config_descriptor(unsigned char *dest, int max_packet_size)
 void usb_iap_hid_init_connection(void)
 {
     logf("iap_hid: init connection");
+    carmode_log("iAP HID interface active");
     iap_hid_active = true;
+#ifdef HAVE_CARMODE
+    carmode_iap2_reset();
+#endif
     /* Transport override and iap_setup() are deferred until
      * actual iAP data arrives via SET_REPORT.  This prevents
      * clobbering serial IAP on docks that use USB only for audio. */
@@ -614,7 +657,11 @@ void usb_iap_hid_init_connection(void)
 void usb_iap_hid_disconnect(void)
 {
     logf("iap_hid: disconnect");
+    carmode_log("iAP HID interface inactive");
     iap_hid_active = false;
+#ifdef HAVE_CARMODE
+    carmode_iap2_reset();
+#endif
     iap_hid_rx_in_progress = false;
     /* No iap_rx_flush() here. A disconnect can leave the framer in
      * ST_DATA -- iap_malloc() on reconnect resets the receive pointers
@@ -704,7 +751,11 @@ bool usb_iap_hid_control_request(struct usb_ctrlrequest *req, void *reqdata,
                                       USB_RECIP_INTERFACE)
                 || (req->wIndex & 0xff) != usb_interface
                 || req->wLength > sizeof(rx_buf))
+            {
+                carmode_log("HID SET_REPORT refused (wLength %d, intf %d)",
+                            req->wLength, req->wIndex & 0xff);
                 return false;
+            }
             if (reqdata)
             {
                 /* Only as many bytes as the first pass agreed to
@@ -713,6 +764,16 @@ bool usb_iap_hid_control_request(struct usb_ctrlrequest *req, void *reqdata,
                  * sizeof(rx_buf) feed whatever followed the buffer
                  * into the packet framer. */
                 int len = MIN(req->wLength, (int)sizeof(rx_buf));
+#ifdef HAVE_CARMODE
+                if (carmode_is_car())
+                {
+                    /* ACK first: the reply goes out on the interrupt IN
+                     * endpoint after the control transfer completes. */
+                    usb_drv_control_response(USB_CONTROL_ACK, NULL, 0);
+                    carmode_iap2_rx(rx_buf, len);
+                    return true;
+                }
+#endif
                 iap_hid_process_rx(rx_buf, len);
                 usb_drv_control_response(USB_CONTROL_ACK, NULL, 0);
             }

@@ -2342,6 +2342,16 @@ const struct settings_list settings[] = {
         ID2P(LANG_NEVER), ID2P(LANG_ALWAYS), ID2P(LANG_WHILE_USB_CHARGE_ONLY), ID2P(LANG_WHILE_MASS_STORAGE_USB_ONLY)),
 #endif
 
+#ifdef USB_ENABLE_IAP_HID
+    CHOICE_SETTING(0, carmode_usb_mode, LANG_CARMODE_USB_MODE, 0,
+                   "carmode usb mode", "drive,car", NULL, 2,
+                   ID2P(LANG_CARMODE_DRIVE), ID2P(LANG_CARMODE_CAR)),
+    CHOICE_SETTING(0, carmode_identity, LANG_CARMODE_IDENTITY, 0,
+                   "carmode usb identity", "ipod,iphone,car_only", NULL, 3,
+                   ID2P(LANG_CARMODE_ID_IPOD), ID2P(LANG_CARMODE_ID_IPHONE),
+                   ID2P(LANG_CARMODE_ID_CAR_ONLY)),
+#endif
+
 #if defined(USB_ENABLE_STORAGE) && defined(HAVE_MULTIDRIVE)
     OFFON_SETTING(0, usb_skip_first_drive, LANG_USB_SKIP_FIRST_DRIVE, false, "usb skip first drive", usb_set_skip_first_drive),
 #endif

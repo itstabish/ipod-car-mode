@@ -837,6 +837,11 @@ struct user_settings
     bool usb_skip_first_drive;
 #endif
 
+#ifdef USB_ENABLE_IAP_HID
+    int carmode_usb_mode;   /* CARMODE_USB_DRIVE / CARMODE_USB_CAR */
+    int carmode_identity;   /* CARMODE_ID_IPOD / _IPHONE / _CAR_ONLY */
+#endif
+
     unsigned char ui_vp_config[64]; /* viewport string for the lists */
 #ifdef HAVE_REMOTE_LCD
     unsigned char remote_ui_vp_config[64]; /* viewport string for the remote lists */

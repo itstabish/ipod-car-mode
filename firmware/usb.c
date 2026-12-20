@@ -42,6 +42,10 @@
 #include "logf.h"
 #include "screendump.h"
 #include "powermgmt.h"
+#include "carmode.h"
+#ifdef HAVE_CARMODE
+#include "version.h"
+#endif
 
 #ifndef BOOTLOADER
 #include "misc.h"
@@ -192,12 +196,41 @@ static inline void usb_handle_hotswap(long id)
 }
 #endif /* HAVE_HOTSWAP */
 
+#ifdef HAVE_CARMODE
+/* Apply the USB mode setting. Returns true for Car Only (no disk). */
+static void carmode_select_now(void)
+{
+    carmode_select(global_settings.carmode_usb_mode,
+                   global_settings.carmode_identity);
+}
+
+static bool usb_apply_carmode(void)
+{
+    int mode, identity;
+
+    carmode_select_now();
+    mode = carmode_is_car() ? CARMODE_USB_CAR : CARMODE_USB_DRIVE;
+    identity = carmode_identity();
+
+    usb_core_set_identity(mode, identity);
+    carmode_log("=== USB connected. Rockbox %s. Mode: %s",
+                rbversion, carmode_describe());
+    return carmode_is_car() && carmode_identity() == CARMODE_ID_CAR_ONLY;
+}
+#endif
+
 static inline void usb_configure_drivers(int for_state)
 {
+    bool no_disk = false;
 #ifdef USB_ENABLE_AUDIO
     // FIXME: doesn't seem to get set when loaded at boot...
     usb_audio = global_settings.usb_audio;
 #endif
+#ifdef HAVE_CARMODE
+    if(for_state != USB_EXTRACTED)
+        no_disk = usb_apply_carmode();
+#endif
+    (void)no_disk;
     switch(for_state)
     {
     case USB_POWERED:
@@ -228,10 +261,10 @@ static inline void usb_configure_drivers(int for_state)
 
     case USB_INSERTED:
 #ifdef USB_ENABLE_STORAGE
-        usb_core_enable_driver(USB_DRIVER_MASS_STORAGE, true);
+        usb_core_enable_driver(USB_DRIVER_MASS_STORAGE, !no_disk);
 #endif
 #ifdef USB_ENABLE_HID
-        usb_core_enable_driver(USB_DRIVER_HID, usb_hid);
+        usb_core_enable_driver(USB_DRIVER_HID, usb_hid && !no_disk);
 #endif
 #ifdef USB_ENABLE_AUDIO
         usb_core_enable_driver(USB_DRIVER_AUDIO, true); /* config 2: always available, host selects */
@@ -250,6 +283,8 @@ static inline void usb_configure_drivers(int for_state)
     case USB_EXTRACTED:
         /* do not call usb_release_exclusive_storage.
          * usb core handles it */
+        carmode_log("=== USB disconnected");
+        carmode_log_flush_soon();
         break;
         /* USB_EXTRACTED: */
     }
@@ -261,6 +296,7 @@ static inline void usb_slave_mode(bool on)
 
     if(on)
     {
+        carmode_log("disk handed to USB host (USB screen)");
         trigger_cpu_boost();
 #ifdef HAVE_PRIORITY_SCHEDULING
         thread_set_priority(thread_self(), PRIORITY_REALTIME);
@@ -274,6 +310,7 @@ static inline void usb_slave_mode(bool on)
 #endif
         /* Entered exclusive mode */
         rc = disk_mount_all();
+        carmode_log("disk back from USB host");
         if(rc <= 0) /* no partition */
             panicf("mount: %d",rc);
 
@@ -460,6 +497,11 @@ static void NORETURN_ATTR usb_thread(void)
 
             usb_state = USB_POWERED;
 
+#ifdef HAVE_CARMODE
+            /* The controller's bus speed is set at init, so pick the mode
+             * first. */
+            carmode_select_now();
+#endif
             usb_stack_enable(true);
 #ifndef BOOTLOADER
 #ifndef HAVE_USB_POWER
