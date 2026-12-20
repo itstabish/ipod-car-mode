@@ -324,3 +324,5 @@ __pycache__
 
 # Debug notes
 /notes/
+/build-carmode/
+/carmode-out/
